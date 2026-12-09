@@ -41,7 +41,7 @@
   footer a { color: var(--accent); }
   @media (max-width: 600px) { main { padding-top: 1.3rem; } .track { grid-template-columns: 1fr auto; } audio { grid-column: 1 / -1; grid-row: 2; } }
 </style>
-<header><span class="mark" aria-hidden="true">?</span> VocalSplitter</header>
+<header><span class="mark" aria-hidden="true">&#9836;</span> VocalSplitter</header>
 <main>
   <h1>Split a song into tracks.</h1>
   <p class="intro muted">Get vocals, drums, bass, guitar, piano and other instruments as separate WAV files. Free, with no sign-in.</p>
@@ -51,7 +51,7 @@
       <input id="file" type="file" accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.aac,.opus" hidden>
       <button type="button" id="choose" class="secondary">Choose audio file</button>
       <span id="filename" class="muted">Or drop a song here</span>
-      <small>MP3, WAV, FLAC and other browser-supported formats � up to 6 minutes</small>
+      <small>MP3, WAV, FLAC and other browser-supported formats &middot; up to 6 minutes</small>
     </div>
     <div class="actions">
       <button type="button" id="split" disabled>Split track</button>
@@ -78,19 +78,25 @@
   const SEGMENT = RATE * 7.8;
   const OVERLAP = Math.floor(SEGMENT / 4);
   const STRIDE = SEGMENT - OVERLAP;
-  const RUNTIME = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/';
+  const RUNTIME = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
   const MODEL = 'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx';
+  const MODEL_SIZE = 136428532;
   let modelSession;
 
   async function modelBytes() {
-    const cache = await self.caches?.open('vocalsplitter-model-v1').catch(() => null);
+    const cache = await self.caches?.open('vocalsplitter-model-v2').catch(() => null);
     const cached = await cache?.match(MODEL).catch(() => null);
-    if (cached) return cached.arrayBuffer();
-    const response = await fetch(MODEL);
-    if (!response.ok) throw new Error('The model download failed. Check your connection and try again.');
+    if (cached) {
+      const bytes = await cached.arrayBuffer();
+      if (bytes.byteLength === MODEL_SIZE) return { bytes, cache: null };
+      await cache.delete(MODEL).catch(() => {});
+    }
+
+    const response = await fetch(MODEL, { cache: 'no-cache' });
+    if (!response.ok) throw new Error('Model download returned HTTP ' + response.status);
     const bytes = await response.arrayBuffer();
-    await cache?.put(MODEL, new Response(bytes)).catch(() => {});
-    return bytes;
+    if (bytes.byteLength !== MODEL_SIZE) throw new Error('Incomplete AI model download');
+    return { bytes, cache };
   }
 
   function wav(channels) {
@@ -146,17 +152,24 @@
   }
 
   self.onmessage = async ({ data: channels }) => {
-    let phase = 'load';
+    let phase = 'runtime';
     try {
       if (!modelSession) {
-        postMessage({ type: 'status', text: 'Loading the AI model.' });
-        const ort = await import(RUNTIME + 'ort.wasm.min.mjs');
+        postMessage({ type: 'status', text: 'Loading the audio engine...' });
+        importScripts(RUNTIME + 'ort.wasm.min.js');
+        const ort = self.ort;
         ort.env.wasm.wasmPaths = RUNTIME;
-        ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
-        const bytes = await modelBytes();
-        postMessage({ type: 'status', text: 'Preparing the AI model.' });
+        ort.env.wasm.numThreads = 1;
+
+        phase = 'download';
+        postMessage({ type: 'status', text: 'Downloading or opening the AI model...' });
+        const { bytes, cache } = await modelBytes();
+
+        phase = 'initialize';
+        postMessage({ type: 'status', text: 'Preparing the AI model...' });
         const session = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
         modelSession = { ort, session };
+        if (cache) cache.put(MODEL, new Response(bytes)).catch(() => {});
       }
       phase = 'split';
       postMessage({ type: 'progress', value: 0 });
@@ -172,8 +185,15 @@
       postMessage({ type: 'done', output: [...output, wav(mix)] });
     } catch (error) {
       console.error(error);
-      const text = phase === 'load' ? 'Could not load the AI model. Check your connection or try a desktop browser.' : 'Could not split this track. Try a shorter file or a desktop browser.';
-      postMessage({ type: 'error', text });
+      const messages = {
+        runtime: 'Could not load the audio engine. Check your connection and try again.',
+        download: 'Could not download the AI model. Check your connection and try again.',
+        initialize: 'The AI model downloaded but could not start. Try a current desktop browser.',
+        split: 'Could not split this track. Try a shorter file or a desktop browser.'
+      };
+      const text = messages[phase];
+      const detail = String(error?.message || error).slice(0, 240);
+      postMessage({ type: 'error', text, detail });
     }
   };
 </script>
@@ -304,7 +324,7 @@
       const channels = [audio.getChannelData(0).slice(), audio.getChannelData(Math.min(1, audio.numberOfChannels - 1)).slice()];
       if (!worker) {
         const source = URL.createObjectURL(new Blob([get('engine').textContent], { type: 'text/javascript' }));
-        try { worker = new Worker(source, { type: 'module' }); }
+        try { worker = new Worker(source); }
         finally { URL.revokeObjectURL(source); }
       }
       worker.onmessage = ({ data }) => {
@@ -316,7 +336,11 @@
             status.textContent = 'Splitting track. ' + data.value + '%';
             break;
           case 'done': render(data.output); finish('Your tracks are ready.'); break;
-          case 'error': resetWorker(); finish(data.text, true); break;
+          case 'error':
+            console.error('VocalSplitter:', data.detail);
+            resetWorker();
+            finish(data.text + ' (' + data.detail + ')', true);
+            break;
         }
       };
       worker.onerror = () => { resetWorker(); finish('The audio processor stopped. Try a shorter file or a desktop browser.', true); };
