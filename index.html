@@ -167,7 +167,11 @@
 
         phase = 'initialize';
         postMessage({ type: 'status', text: 'Preparing the AI model...' });
-        const session = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
+        // Folding this graph's constants can exceed the WebAssembly memory limit.
+        const session = await ort.InferenceSession.create(bytes, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'disabled'
+        });
         modelSession = { ort, session };
         if (cache) cache.put(MODEL, new Response(bytes)).catch(() => {});
       }
